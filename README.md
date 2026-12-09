@@ -113,6 +113,9 @@ in its previous good state.
 A failed SHA-256 check after download deletes the temporary file and exits
 with a non-zero status. `dest` is not modified.
 
+A download that receives no data for 60 seconds is given up, in the same
+way. There is no limit on how long a whole download takes.
+
 ## Non-goals
 
 - Repository mirroring (use `rsync`, `apt-mirror`, `reposync`, or similar).

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -9,7 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+// stallTimeout is how long a download may receive nothing before it is
+// given up.
+const stallTimeout = 60 * time.Second
 
 // processFile decides what to do with one File entry and either performs
 // the work or, when dryRun is true, only prints the intended action.
@@ -49,7 +55,7 @@ func doFetch(f File, want string) error {
 	}
 
 	tmp := fmt.Sprintf("%s.tmp.%d", f.Dest, os.Getpid())
-	gotHex, err := downloadTo(f.URL, tmp)
+	gotHex, err := downloadTo(f.URL, tmp, stallTimeout)
 	if err != nil {
 		os.Remove(tmp)
 		return err
@@ -90,10 +96,41 @@ func verifyExisting(path, want string) (bool, error) {
 	return got == want, nil
 }
 
+// progressReader pushes the stall timer back whenever data arrives.
+type progressReader struct {
+	r     io.Reader
+	timer *time.Timer
+	stall time.Duration
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.timer.Reset(p.stall)
+	}
+	return n, err
+}
+
 // downloadTo streams `url` into a newly created file at `dest` and returns
 // the lowercased hex sha256 of the bytes that were written.
-func downloadTo(url, dest string) (string, error) {
-	resp, err := http.Get(url)
+//
+// A download that receives nothing for `stall` is given up. Not a limit on
+// the whole download: an ISO of several GB takes as long as the link needs,
+// and what has to end is a server that stopped sending.
+func downloadTo(url, dest string, stall time.Duration) (string, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(stall, cancel)
+	defer timer.Stop()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", fmt.Errorf("http get %s: %w", url, err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("http get %s: no response for %s", url, stall)
+	}
 	if err != nil {
 		return "", fmt.Errorf("http get %s: %w", url, err)
 	}
@@ -110,7 +147,12 @@ func downloadTo(url, dest string) (string, error) {
 	defer out.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, h), resp.Body); err != nil {
+	body := &progressReader{r: resp.Body, timer: timer, stall: stall}
+	_, err = io.Copy(io.MultiWriter(out, h), body)
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("http get %s: no data for %s", url, stall)
+	}
+	if err != nil {
 		return "", fmt.Errorf("write %s: %w", dest, err)
 	}
 	if err := out.Sync(); err != nil {
