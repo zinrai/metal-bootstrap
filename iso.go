@@ -133,6 +133,7 @@ const (
 	isoSectorSize    = 2048
 	isoFirstDescr    = 16   // the volume descriptor set starts here
 	isoDirFlagSubdir = 0x02 // "directory" bit in a record's file flags
+	isoMinRecordLen  = 34   // 33 fixed bytes and an identifier of one
 )
 
 // isoNode is one located directory entry: where its data begins (in
@@ -210,6 +211,11 @@ func isoChild(r io.ReaderAt, dir isoNode, name string) (isoNode, bool, error) {
 		}
 		if pos+recLen > len(buf) {
 			break
+		}
+		// An error, not skipped: a record this short has no room for its
+		// identifier, so the rest of the directory cannot be trusted either.
+		if recLen < isoMinRecordLen {
+			return isoNode{}, false, fmt.Errorf("short directory record (%d bytes)", recLen)
 		}
 		rec := buf[pos : pos+recLen]
 		pos += recLen
